@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>教学视频批量水印工具</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon">WM</div>
+        <div>
+          <h1>教学视频批量水印工具</h1>
+          <p class="subtitle">本机 FFmpeg 批量渲染 · 支持多视频 × 多学员 · Mac / Windows 通用</p>
+        </div>
+      </div>
+      <div class="system-badge" id="systemInfoBadge">正在检测本机环境...</div>
+    </header>
+
+    <main class="main-grid">
+      <!-- Left: Create Task Form -->
+      <section class="card form-card">
+        <div class="card-header">
+          <h2>新建水印任务</h2>
+          <span class="hint">支持 1→N、M→1 及 M×N 批量生成</span>
+        </div>
+
+        <form id="taskForm" novalidate>
+          <!-- 1. Task Name -->
+          <div class="field-group">
+            <label for="taskName">1. 任务名称 <span class="required">*</span></label>
+            <input
+              id="taskName"
+              type="text"
+              placeholder="例如：Blender全套课程-张三 / Python第3课-12月批次"
+              maxlength="120"
+              required
+            />
+          </div>
+
+          <!-- 2. Source Videos (Single or Multiple) -->
+          <div class="field-group">
+            <div class="field-header-row">
+              <label>2. 选择教学视频（支持多选）<span class="required">*</span></label>
+              <div class="mini-tabs" id="videoSourceTabs">
+                <button type="button" class="mini-tab active" data-tab="upload">上传视频</button>
+                <button type="button" class="mini-tab" data-tab="local">本机路径/文件夹</button>
+                <button type="button" class="mini-tab" data-tab="recent">最近使用</button>
+              </div>
+            </div>
+
+            <!-- Upload Panel -->
+            <div class="source-panel" id="panel-upload">
+              <div class="dropzone" id="dropzone">
+                <input id="videoFileInput" type="file" accept="video/mp4,.mp4,.mov,.mkv,.m4v,.avi,.webm" multiple hidden />
+                <div class="dropzone-title">点击选择或拖拽一个/多个 MP4 视频到此处</div>
+                <div class="dropzone-sub">采用队列流式写入本机磁盘，支持多文件与 GB 级大视频</div>
+              </div>
+              <div class="upload-progress hidden" id="uploadProgressBox">
+                <div class="progress-meta">
+                  <span id="uploadProgressText">正在上传...</span>
+                  <span id="uploadProgressPct">0%</span>
+                </div>
+                <div class="progress-track">
+                  <div class="progress-fill" id="uploadProgressFill" style="width: 0%"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Local File / Folder Path Panel -->
+            <div class="source-panel hidden" id="panel-local">
+              <div class="inline-input-row">
+                <input
+                  id="localVideoPath"
+                  type="text"
+                  placeholder="粘贴本机 MP4 文件路径或整个课程文件夹路径"
+                />
+                <button type="button" class="btn btn-secondary" id="loadLocalVideoBtn">加载</button>
+              </div>
+              <div class="local-options-row">
+                <label class="checkbox-inline">
+                  <input type="checkbox" id="localRecursiveCheckbox" />
+                  <span>若为文件夹，同时扫描子文件夹</span>
+                </label>
+                <span class="helper-text inline-helper">免拷贝直接读取，按自然顺序导入</span>
+              </div>
+            </div>
+
+            <!-- Recent Videos Panel -->
+            <div class="source-panel hidden" id="panel-recent">
+              <div id="recentVideosList" class="recent-list">
+                <div class="empty-hint">暂无历史视频记录</div>
+              </div>
+            </div>
+
+            <!-- Selected Videos List -->
+            <div class="selected-videos-box hidden" id="selectedVideosBox">
+              <div class="selected-videos-head">
+                <span id="selectedVideosSummary"></span>
+                <button type="button" class="btn-link" id="clearVideosBtn">清空已选</button>
+              </div>
+              <div class="selected-videos-list" id="selectedVideosList"></div>
+            </div>
+          </div>
+
+          <!-- 3. Watermark Mode -->
+          <div class="field-group">
+            <label>3. 水印移动方式</label>
+            <div class="option-grid option-grid-2" id="watermarkModeOptions">
+              <!-- Populated dynamically from /api/system/info -->
+            </div>
+          </div>
+
+          <!-- 4. Encoder Selection -->
+          <div class="field-group">
+            <label>4. 编码策略</label>
+            <div class="option-grid" id="encoderOptions">
+              <!-- Populated dynamically from /api/system/info -->
+            </div>
+          </div>
+
+          <!-- 5. Students Input -->
+          <div class="field-group">
+            <div class="field-header-row">
+              <label>5. 学员名单（姓名 + 手机号）<span class="required">*</span></label>
+              <div class="mini-tabs" id="studentModeTabs">
+                <button type="button" class="mini-tab active" data-mode="paste">多行文本粘贴</button>
+                <button type="button" class="mini-tab" data-mode="table">逐条录入</button>
+              </div>
+            </div>
+
+            <!-- Paste Mode -->
+            <div id="studentPanelPaste">
+              <textarea
+                id="studentsPasteInput"
+                rows="5"
+                placeholder="每行一位学员，支持空格、Tab（Excel直接复制）或逗号分隔：&#10;张三 13800000001&#10;李四,13900000002"
+              ></textarea>
+              <div class="paste-status-bar">
+                <span id="pasteSummary" class="helper-text">粘贴后将自动识别姓名与手机号</span>
+                <button type="button" class="btn-link hidden" id="movePasteToTableBtn">转入逐条表格微调</button>
+              </div>
+              <div id="pasteErrorsBox" class="error-box hidden"></div>
+              <div id="pastePreviewBox" class="preview-chips hidden"></div>
+            </div>
+
+            <!-- Table Mode -->
+            <div id="studentPanelTable" class="hidden">
+              <div class="student-table" id="studentRowsContainer"></div>
+              <div class="table-actions">
+                <button type="button" class="btn btn-secondary btn-sm" id="addStudentRowBtn">+ 添加一位学员</button>
+                <button type="button" class="btn-link" id="clearStudentRowsBtn">清空</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Form Error -->
+          <div id="formError" class="error-box hidden"></div>
+
+          <!-- Submit -->
+          <button type="submit" class="btn btn-primary btn-block" id="submitTaskBtn">
+            开始执行
+          </button>
+        </form>
+      </section>
+
+      <!-- Right: Tasks & Live Progress -->
+      <section class="card tasks-card">
+        <div class="card-header">
+          <h2>任务列表与实时进度</h2>
+          <button type="button" class="btn btn-secondary btn-sm" id="refreshTasksBtn">刷新</button>
+        </div>
+
+        <div id="tasksList" class="tasks-list">
+          <div class="empty-state">暂无任务，请在左侧创建第一个批量水印任务。</div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Confirm Task Modal -->
+  <div id="confirmModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="confirmModalTitle">确认开始执行任务</h3>
+        <button type="button" class="modal-close" id="confirmModalClose" aria-label="关闭">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="modal-summary">
+          <div class="modal-row">
+            <span class="modal-label">任务名称</span>
+            <span class="modal-value" id="confirmTaskName"></span>
+          </div>
+          <div class="modal-row">
+            <span class="modal-label">预计生成</span>
+            <span class="modal-value" id="confirmTotalOutputs"></span>
+          </div>
+          <div class="modal-row">
+            <span class="modal-label">水印方式</span>
+            <span class="modal-value" id="confirmModeInfo"></span>
+          </div>
+          <div class="modal-row">
+            <span class="modal-label">编码策略</span>
+            <span class="modal-value" id="confirmEncoderInfo"></span>
+          </div>
+          <div class="modal-row modal-row-col">
+            <span class="modal-label" id="confirmVideosTitle">教学视频</span>
+            <div class="modal-chips" id="confirmVideosList"></div>
+          </div>
+          <div class="modal-row modal-row-col">
+            <span class="modal-label" id="confirmStudentsTitle">学员名单</span>
+            <div class="modal-chips" id="confirmStudentsList"></div>
+          </div>
+        </div>
+        <p class="modal-note" id="confirmModalNote">
+          确认提交后将立即开始渲染，并自动清空左侧表单以防重复提交（源视频可在「最近使用」中复用）。
+        </p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" id="confirmCancelBtn">返回修改</button>
+        <button type="button" class="btn btn-primary" id="confirmSubmitBtn">确认开始执行</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Clean Outputs Confirmation Modal -->
+  <div id="cleanModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="cleanModalTitle">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="cleanModalTitle">确认清空本次任务视频</h3>
+        <button type="button" class="modal-close" id="cleanModalClose" aria-label="关闭">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="modal-summary">
+          <div class="modal-row">
+            <span class="modal-label">任务名称</span>
+            <span class="modal-value" id="cleanTaskName"></span>
+          </div>
+          <div class="modal-row">
+            <span class="modal-label">待删除成品</span>
+            <span class="modal-value" id="cleanFilesSummary"></span>
+          </div>
+          <div class="modal-row">
+            <span class="modal-label">预计释放空间</span>
+            <span class="modal-value" id="cleanSpaceSummary"></span>
+          </div>
+        </div>
+        <div class="modal-warning-box">
+          此操作将永久删除本次任务生成的带水印 MP4 文件且<strong>无法恢复</strong>，请确认已将视频发送给学员。<br />
+          源教学视频与任务历史记录仍会保留。
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" id="cleanCancelBtn">取消</button>
+        <button type="button" class="btn btn-danger-solid" id="cleanConfirmBtn">确认清空视频</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

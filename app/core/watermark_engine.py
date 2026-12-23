@@ -1,0 +1,592 @@
+from __future__ import annotations
+
+import json
+import os
+import platform
+import subprocess
+import threading
+import time
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+
+from PIL import Image, ImageDraw, ImageFont
+
+from app.config import resolve_ffmpeg_binary, resolve_font_path
+
+
+class TaskCancelledError(Exception):
+    """Raised when a watermark rendering job is cancelled by the user."""
+
+
+@dataclass
+class WatermarkStyle:
+    font_size: int = 36
+    fill: Tuple[int, int, int, int] = (255, 255, 255, 110)
+    stroke_width: int = 1
+    stroke_fill: Tuple[int, int, int, int] = (0, 0, 0, 90)
+    padding: int = 10
+    margin: int = 20
+    interval_seconds: int = 10
+    float_vx: int = 37
+    float_vy: int = 23
+    position_mode: str = "floating"
+
+
+@dataclass
+class VideoInfo:
+    duration: float
+    width: int
+    height: int
+    fps: float
+    bitrate: int
+    video_codec: str
+    audio_codec: Optional[str]
+    size_bytes: int
+
+
+def _subprocess_platform_kwargs() -> Dict[str, Any]:
+    if os.name == "nt":
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if creationflags:
+            return {"creationflags": creationflags}
+    return {}
+
+
+def _safe_unlink(path: Path, retries: int = 5, delay: float = 0.1) -> None:
+    for attempt in range(retries):
+        if not path.exists():
+            return
+        try:
+            path.unlink()
+            return
+        except OSError:
+            if attempt < retries - 1:
+                time.sleep(delay)
+
+
+def make_watermark(
+    text: str,
+    output_path: Union[str, Path],
+    style: Optional[WatermarkStyle] = None,
+    font_path: Optional[str] = None,
+) -> Path:
+    """Render a transparent RGBA PNG watermark for the given text."""
+    style = style or WatermarkStyle()
+    resolved_font = font_path or resolve_font_path()
+    font = ImageFont.truetype(resolved_font, style.font_size)
+
+    box = font.getbbox(text, stroke_width=style.stroke_width)
+    text_w = max(1, box[2] - box[0])
+    text_h = max(1, box[3] - box[1])
+
+    img_w = text_w + style.padding * 2
+    img_h = text_h + style.padding * 2
+    img = Image.new("RGBA", (img_w, img_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.text(
+        (style.padding - box[0], style.padding - box[1]),
+        text,
+        font=font,
+        fill=style.fill,
+        stroke_width=style.stroke_width,
+        stroke_fill=style.stroke_fill,
+    )
+
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out)
+    return out
+
+
+def _parse_fps(rate_str: str) -> float:
+    if not rate_str or rate_str == "0/0":
+        return 0.0
+    if "/" in rate_str:
+        num, den = rate_str.split("/", 1)
+        try:
+            den_f = float(den)
+            return round(float(num) / den_f, 3) if den_f else 0.0
+        except ValueError:
+            return 0.0
+    try:
+        return round(float(rate_str), 3)
+    except ValueError:
+        return 0.0
+
+
+def probe_video(video_path: Union[str, Path]) -> VideoInfo:
+    """Inspect a video file using ffprobe and return metadata."""
+    path = Path(video_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"视频文件不存在: {path}")
+
+    cmd = [
+        resolve_ffmpeg_binary("ffprobe"),
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        str(path),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **_subprocess_platform_kwargs(),
+        )
+    except FileNotFoundError:
+        raise RuntimeError(
+            "未检测到 ffprobe，请安装 FFmpeg 或将便携版 ffmpeg/ffprobe 放入项目 bin/ 目录。"
+        )
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip()
+        raise ValueError(f"无法读取视频信息，请确认文件为有效视频: {err}")
+
+    data = json.loads(proc.stdout)
+    streams = data.get("streams", [])
+    fmt = data.get("format", {})
+
+    video_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    if not video_stream:
+        raise ValueError("该文件中未检测到视频流，请上传有效的视频文件。")
+
+    audio_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+
+    duration_raw = fmt.get("duration") or video_stream.get("duration") or 0
+    try:
+        duration = float(duration_raw)
+    except (TypeError, ValueError):
+        duration = 0.0
+
+    bitrate_raw = fmt.get("bit_rate") or video_stream.get("bit_rate") or 0
+    try:
+        bitrate = int(float(bitrate_raw))
+    except (TypeError, ValueError):
+        bitrate = 0
+
+    fps = _parse_fps(
+        video_stream.get("avg_frame_rate") or video_stream.get("r_frame_rate") or ""
+    )
+
+    return VideoInfo(
+        duration=duration,
+        width=int(video_stream.get("width") or 0),
+        height=int(video_stream.get("height") or 0),
+        fps=fps,
+        bitrate=bitrate,
+        video_codec=str(video_stream.get("codec_name") or "unknown"),
+        audio_codec=str(audio_stream.get("codec_name")) if audio_stream else None,
+        size_bytes=path.stat().st_size,
+    )
+
+
+@lru_cache(maxsize=1)
+def _query_ffmpeg_encoders() -> str:
+    try:
+        proc = subprocess.run(
+            [resolve_ffmpeg_binary("ffmpeg"), "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            **_subprocess_platform_kwargs(),
+        )
+        return proc.stdout or ""
+    except FileNotFoundError:
+        return ""
+
+
+@lru_cache(maxsize=8)
+def _test_hardware_encoder(codec_name: str) -> bool:
+    """Verify a hardware encoder actually works on the host GPU/driver by encoding 1 tiny frame."""
+    try:
+        proc = subprocess.run(
+            [
+                resolve_ffmpeg_binary("ffmpeg"),
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x64:d=0.1",
+                "-frames:v",
+                "1",
+                "-c:v",
+                codec_name,
+                "-f",
+                "null",
+                "-",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+            **_subprocess_platform_kwargs(),
+        )
+        return proc.returncode == 0
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return False
+
+
+@lru_cache(maxsize=1)
+def get_available_encoders() -> List[Dict[str, Any]]:
+    """Return actually-usable H.264 encoder options for the current machine."""
+    encoders_out = _query_ffmpeg_encoders()
+    sys_name = platform.system()
+
+    options: List[Dict[str, Any]] = [
+        {
+            "id": "libx264",
+            "label": "软件编码 (libx264)",
+            "description": "教学录屏速度极快、输出体积更小、Mac/Windows 通用且最稳定",
+            "recommended": True,
+        }
+    ]
+
+    hw_candidates: List[Tuple[str, str, str, str]] = []
+    if sys_name == "Darwin":
+        hw_candidates.append(
+            (
+                "videotoolbox",
+                "h264_videotoolbox",
+                "硬件加速 (Apple VideoToolbox)",
+                "使用 Mac 芯片硬件编码，CPU 占用更低，适合高动态视频或后台运行",
+            )
+        )
+    elif sys_name == "Windows":
+        hw_candidates.extend(
+            [
+                (
+                    "nvenc",
+                    "h264_nvenc",
+                    "硬件加速 (NVIDIA NVENC)",
+                    "使用 NVIDIA 显卡硬件编码，CPU 占用更低",
+                ),
+                (
+                    "qsv",
+                    "h264_qsv",
+                    "硬件加速 (Intel QSV)",
+                    "使用 Intel 核显硬件编码，CPU 占用更低",
+                ),
+                (
+                    "amf",
+                    "h264_amf",
+                    "硬件加速 (AMD AMF)",
+                    "使用 AMD 显卡硬件编码，CPU 占用更低",
+                ),
+            ]
+        )
+
+    for enc_id, codec_name, label, desc in hw_candidates:
+        if codec_name in encoders_out and _test_hardware_encoder(codec_name):
+            options.append(
+                {
+                    "id": enc_id,
+                    "label": label,
+                    "description": desc,
+                    "recommended": False,
+                }
+            )
+
+    return options
+
+
+def get_default_encoder() -> str:
+    options = get_available_encoders()
+    for opt in options:
+        if opt.get("recommended"):
+            return str(opt["id"])
+    return "libx264"
+
+
+def resolve_encoder(encoder: str) -> str:
+    available_ids = {opt["id"] for opt in get_available_encoders()}
+    if encoder in available_ids:
+        return encoder
+    return get_default_encoder()
+
+
+def get_watermark_modes() -> List[Dict[str, Any]]:
+    """Return watermark movement/position modes selectable in the UI."""
+    return [
+        {
+            "id": "floating",
+            "label": "全屏缓慢漂移",
+            "description": "水印匀速缓慢移动并在画面边缘平滑反弹，防盗录且观感柔和",
+            "recommended": True,
+        },
+        {
+            "id": "jumping",
+            "label": "每 10 秒切换位置",
+            "description": "水印每隔 10 秒自动跳动到画面不同区域",
+            "recommended": False,
+        },
+    ]
+
+
+def get_default_watermark_mode() -> str:
+    return "floating"
+
+
+def resolve_watermark_mode(mode: str) -> str:
+    valid = {m["id"] for m in get_watermark_modes()} | {
+        "top_left",
+        "top_right",
+        "bottom_left",
+        "bottom_right",
+        "center",
+    }
+    return mode if mode in valid else get_default_watermark_mode()
+
+
+def build_overlay_filter(style: Optional[WatermarkStyle] = None) -> str:
+    """Build FFmpeg overlay filter expression according to position_mode."""
+    style = style or WatermarkStyle()
+    m = max(0, style.margin)
+    iv = max(1, style.interval_seconds)
+    mode = style.position_mode
+
+    if mode == "floating":
+        vx = max(1, style.float_vx)
+        vy = max(1, style.float_vy)
+        rx = f"max(1,W-w-{m * 2})"
+        ry = f"max(1,H-h-{m * 2})"
+        return (
+            f"overlay=x='{m}+abs(mod(t*{vx}+{rx},2*{rx})-{rx})'"
+            f":y='{m}+abs(mod(t*{vy}+{ry},2*{ry})-{ry})'"
+        )
+    if mode == "top_left":
+        return f"overlay=x={m}:y={m}"
+    if mode == "top_right":
+        return f"overlay=x=max({m}\\,W-w-{m}):y={m}"
+    if mode == "bottom_left":
+        return f"overlay=x={m}:y=max({m}\\,H-h-{m})"
+    if mode == "bottom_right":
+        return f"overlay=x=max({m}\\,W-w-{m}):y=max({m}\\,H-h-{m})"
+    if mode == "center":
+        return "overlay=x=(W-w)/2:y=(H-h)/2"
+
+    # jumping mode: relocate every interval_seconds within safe edge margins
+    return (
+        f"overlay=x='{m}+mod(floor(t/{iv})*397,max(1,W-w-{m * 2}))'"
+        f":y='{m}+mod(floor(t/{iv})*211,max(1,H-h-{m * 2}))'"
+    )
+
+
+def build_encoder_args(encoder: str, source_bitrate: int = 0) -> List[str]:
+    resolved = resolve_encoder(encoder)
+    if resolved == "videotoolbox":
+        return [
+            "-c:v",
+            "h264_videotoolbox",
+            "-q:v",
+            "62",
+            "-allow_sw",
+            "1",
+            "-pix_fmt",
+            "yuv420p",
+        ]
+    if resolved == "nvenc":
+        return [
+            "-c:v",
+            "h264_nvenc",
+            "-preset",
+            "p4",
+            "-cq",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+        ]
+    if resolved == "qsv":
+        return [
+            "-c:v",
+            "h264_qsv",
+            "-global_quality",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+        ]
+    if resolved == "amf":
+        return [
+            "-c:v",
+            "h264_amf",
+            "-quality",
+            "balanced",
+            "-rc",
+            "cqp",
+            "-qp_i",
+            "23",
+            "-qp_p",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+        ]
+    return [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "23",
+        "-pix_fmt",
+        "yuv420p",
+    ]
+
+
+def burn_watermark(
+    src_path: Union[str, Path],
+    wm_path: Union[str, Path],
+    out_path: Union[str, Path],
+    *,
+    duration: Optional[float] = None,
+    encoder: str = "auto",
+    style: Optional[WatermarkStyle] = None,
+    on_progress: Optional[Callable[[float, str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+    on_process_start: Optional[Callable[[subprocess.Popen], None]] = None,
+) -> Path:
+    """Burn a PNG watermark onto a video with real-time progress reporting and cancellation."""
+    src = Path(src_path)
+    wm = Path(wm_path)
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    if duration is None or duration <= 0:
+        info = probe_video(src)
+        duration = info.duration
+        source_bitrate = info.bitrate
+    else:
+        source_bitrate = 0
+
+    tmp_out = out.with_name(f"{out.stem}.tmp{out.suffix}")
+    _safe_unlink(tmp_out)
+
+    vf = build_overlay_filter(style)
+    encoder_args = build_encoder_args(encoder, source_bitrate=source_bitrate)
+
+    cmd = [
+        resolve_ffmpeg_binary("ffmpeg"),
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-progress",
+        "pipe:1",
+        "-nostats",
+        "-i",
+        str(src),
+        "-i",
+        str(wm),
+        "-filter_complex",
+        vf,
+        *encoder_args,
+        "-c:a",
+        "copy",
+        "-movflags",
+        "+faststart",
+        str(tmp_out),
+    ]
+
+    if cancel_event and cancel_event.is_set():
+        raise TaskCancelledError("任务已取消")
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+        **_subprocess_platform_kwargs(),
+    )
+    if on_process_start:
+        on_process_start(proc)
+
+    stderr_chunks: List[str] = []
+
+    def _drain_stderr() -> None:
+        if proc.stderr is None:
+            return
+        for line in proc.stderr:
+            stderr_chunks.append(line)
+
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    stderr_thread.start()
+
+    current_speed = ""
+    last_percent = 0.0
+
+    try:
+        if proc.stdout is not None:
+            for raw_line in proc.stdout:
+                if cancel_event and cancel_event.is_set():
+                    _terminate_process(proc)
+                    raise TaskCancelledError("任务已取消")
+
+                line = raw_line.strip()
+                if not line or "=" not in line:
+                    continue
+
+                key, val = line.split("=", 1)
+                if key == "speed":
+                    current_speed = "" if val == "N/A" else val.strip()
+                elif key in ("out_time_us", "out_time_ms"):
+                    if val != "N/A" and duration and duration > 0:
+                        try:
+                            out_us = int(val)
+                            out_sec = out_us / 1_000_000.0
+                            pct = min(99.5, max(0.0, (out_sec / duration) * 100.0))
+                            if pct >= last_percent:
+                                last_percent = pct
+                                if on_progress:
+                                    on_progress(round(pct, 1), current_speed)
+                        except ValueError:
+                            pass
+                elif key == "progress" and val == "end":
+                    if on_progress:
+                        on_progress(99.9, current_speed)
+
+        retcode = proc.wait()
+        stderr_thread.join(timeout=2)
+
+        if cancel_event and cancel_event.is_set():
+            raise TaskCancelledError("任务已取消")
+
+        if retcode != 0:
+            err_msg = "".join(stderr_chunks).strip() or f"ffmpeg exit code {retcode}"
+            raise RuntimeError(f"FFmpeg 处理失败: {err_msg}")
+
+        os.replace(tmp_out, out)
+        if on_progress:
+            on_progress(100.0, current_speed)
+        return out
+    except Exception:
+        if proc.poll() is None:
+            _terminate_process(proc)
+        _safe_unlink(tmp_out)
+        raise
+
+
+def _terminate_process(proc: subprocess.Popen) -> None:
+    try:
+        proc.terminate()
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=3)
+    except OSError:
+        pass
