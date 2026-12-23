@@ -168,13 +168,33 @@
 
       <!-- Right: Tasks & Live Progress -->
       <section class="card tasks-card">
-        <div class="card-header">
+        <div class="card-header tasks-header">
           <h2>任务列表与实时进度</h2>
-          <button type="button" class="btn btn-secondary btn-sm" id="refreshTasksBtn">刷新</button>
+          <div class="tasks-header-controls">
+            <div class="mini-tabs" id="taskFilterTabs">
+              <button type="button" class="mini-tab active" data-filter="all">全部</button>
+              <button type="button" class="mini-tab" data-filter="active">进行中</button>
+              <button type="button" class="mini-tab" data-filter="completed">已完成</button>
+              <button type="button" class="mini-tab" data-filter="failed">异常</button>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="refreshTasksBtn">刷新</button>
+          </div>
         </div>
 
         <div id="tasksList" class="tasks-list">
           <div class="empty-state">暂无任务，请在左侧创建第一个批量水印任务。</div>
+        </div>
+
+        <div id="tasksPagination" class="pagination-bar hidden">
+          <div class="pagination-info">
+            <span id="paginationSummary">共 0 条任务</span>
+            <select id="pageSizeSelect" class="page-size-select" aria-label="每页条数">
+              <option value="5" selected>5 条/页</option>
+              <option value="10">10 条/页</option>
+              <option value="20">20 条/页</option>
+            </select>
+          </div>
+          <div class="pagination-controls" id="paginationControls"></div>
         </div>
       </section>
     </main>

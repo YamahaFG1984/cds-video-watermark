@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import sqlite3
 import threading
 from datetime import datetime, timezone
@@ -225,6 +226,59 @@ class Database:
                 ).fetchall()
                 tasks.append(self._assemble_task(t_dict, [dict(r) for r in item_rows]))
             return tasks
+
+    def list_tasks_paginated(
+        self,
+        page: int = 1,
+        page_size: int = 5,
+        status_filter: str = "all",
+    ) -> Dict[str, Any]:
+        page = max(1, int(page))
+        page_size = max(1, min(50, int(page_size)))
+
+        where_clause = ""
+        if status_filter == "active":
+            where_clause = "WHERE status IN ('pending', 'running')"
+        elif status_filter == "completed":
+            where_clause = "WHERE status = 'completed'"
+        elif status_filter == "failed":
+            where_clause = "WHERE status IN ('failed', 'partial_failed', 'cancelled')"
+        else:
+            status_filter = "all"
+
+        with self._lock, self._connect() as conn:
+            total = int(
+                conn.execute(
+                    f"SELECT COUNT(*) AS cnt FROM tasks {where_clause}"
+                ).fetchone()["cnt"]
+            )
+            total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
+            if page > total_pages:
+                page = total_pages
+            offset = (page - 1) * page_size
+
+            task_rows = conn.execute(
+                f"SELECT * FROM tasks {where_clause} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                (page_size, offset),
+            ).fetchall()
+
+            tasks: List[Dict[str, Any]] = []
+            for t in task_rows:
+                t_dict = dict(t)
+                item_rows = conn.execute(
+                    "SELECT * FROM task_items WHERE task_id = ? ORDER BY seq ASC",
+                    (t_dict["id"],),
+                ).fetchall()
+                tasks.append(self._assemble_task(t_dict, [dict(r) for r in item_rows]))
+
+        return {
+            "items": tasks,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": total_pages,
+            "status_filter": status_filter,
+        }
 
     def get_item(self, item_id: str) -> Optional[Dict[str, Any]]:
         with self._lock, self._connect() as conn:

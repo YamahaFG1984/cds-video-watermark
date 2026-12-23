@@ -9,6 +9,11 @@
     parsedPaste: { students: [], errors: [], duplicates: 0, skipped_headers: 0 },
     tableStudents: [{ name: "", phone: "" }],
     tasks: [],
+    taskPage: 1,
+    taskPageSize: 5,
+    taskTotal: 0,
+    taskTotalPages: 1,
+    taskFilter: "all",
     expandedTasks: new Set(),
     eventSources: new Map(),
     uploading: false,
@@ -792,8 +797,11 @@
       closeConfirmModal();
       resetTaskForm();
       state.expandedTasks.add(task.id);
-      upsertTask(task);
-      ensureEventStream(task);
+      // Jump back to page 1 under "all" so the newly created task is immediately visible
+      state.taskFilter = "all";
+      state.taskPage = 1;
+      syncTaskFilterTabs();
+      await loadTasks();
       showToast(`任务「${task.name}」已开始执行，表单已清空`);
     } catch (err) {
       state.submitting = false;
@@ -849,27 +857,116 @@
     };
   }
 
+  function syncTaskFilterTabs() {
+    $("taskFilterTabs").querySelectorAll(".mini-tab").forEach((t) => {
+      t.classList.toggle("active", t.dataset.filter === state.taskFilter);
+    });
+  }
+
+  function closeStaleEventSources(activeIds) {
+    for (const [taskId, es] of state.eventSources.entries()) {
+      if (!activeIds.has(taskId)) {
+        es.close();
+        state.eventSources.delete(taskId);
+      }
+    }
+  }
+
   async function loadTasks() {
     try {
-      const tasks = await apiJson("/api/tasks");
+      const qs = new URLSearchParams({
+        page: String(state.taskPage),
+        page_size: String(state.taskPageSize),
+        status: state.taskFilter,
+      });
+      const data = await apiJson(`/api/tasks?${qs.toString()}`);
+      const tasks = Array.isArray(data) ? data : data.items || [];
       state.tasks = tasks;
+      state.taskTotal = Array.isArray(data) ? tasks.length : Number(data.total || 0);
+      state.taskPage = Array.isArray(data) ? 1 : Number(data.page || 1);
+      state.taskTotalPages = Array.isArray(data) ? 1 : Number(data.total_pages || 1);
+
+      const currentIds = new Set(tasks.map((t) => t.id));
+      closeStaleEventSources(currentIds);
+
       tasks.forEach((t, index) => {
-        if (index === 0 || t.status === "running" || t.status === "pending") {
+        if (
+          (state.taskPage === 1 && index === 0) ||
+          t.status === "running" ||
+          t.status === "pending"
+        ) {
           state.expandedTasks.add(t.id);
         }
         ensureEventStream(t);
       });
       renderTasks();
+      renderPagination();
     } catch (err) {
       showToast(`加载任务失败：${err.message}`);
     }
   }
 
+  function buildPageNumbers(current, total) {
+    if (total <= 7) {
+      return Array.from({ length: total }, (_, i) => i + 1);
+    }
+    const pages = [1];
+    const start = Math.max(2, current - 1);
+    const end = Math.min(total - 1, current + 1);
+    if (start > 2) pages.push("...");
+    for (let p = start; p <= end; p += 1) pages.push(p);
+    if (end < total - 1) pages.push("...");
+    pages.push(total);
+    return pages;
+  }
+
+  function renderPagination() {
+    const bar = $("tasksPagination");
+    if (state.taskTotal <= 0) {
+      bar.classList.add("hidden");
+      return;
+    }
+    bar.classList.remove("hidden");
+    $("paginationSummary").textContent = `共 ${state.taskTotal} 条任务 · 第 ${state.taskPage} / ${state.taskTotalPages} 页`;
+    $("pageSizeSelect").value = String(state.taskPageSize);
+
+    const pages = buildPageNumbers(state.taskPage, state.taskTotalPages);
+    const controls = $("paginationControls");
+    controls.innerHTML = [
+      `<button type="button" class="page-btn" data-page="${state.taskPage - 1}" ${state.taskPage <= 1 ? "disabled" : ""}>上一页</button>`,
+      ...pages.map((p) =>
+        p === "..."
+          ? '<span class="page-ellipsis">…</span>'
+          : `<button type="button" class="page-btn ${p === state.taskPage ? "active" : ""}" data-page="${p}">${p}</button>`
+      ),
+      `<button type="button" class="page-btn" data-page="${state.taskPage + 1}" ${state.taskPage >= state.taskTotalPages ? "disabled" : ""}>下一页</button>`,
+    ].join("");
+
+    controls.querySelectorAll(".page-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const targetPage = Number(btn.dataset.page);
+        if (
+          Number.isNaN(targetPage) ||
+          targetPage < 1 ||
+          targetPage > state.taskTotalPages ||
+          targetPage === state.taskPage
+        ) {
+          return;
+        }
+        state.taskPage = targetPage;
+        loadTasks();
+      });
+    });
+  }
+
   function renderTasks() {
     const container = $("tasksList");
     if (!state.tasks.length) {
-      container.innerHTML =
-        '<div class="empty-state">暂无任务，请在左侧创建第一个批量水印任务。</div>';
+      const emptyMsg =
+        state.taskFilter === "all"
+          ? "暂无任务，请在左侧创建第一个批量水印任务。"
+          : "当前筛选条件下暂无任务。";
+      container.innerHTML = `<div class="empty-state">${emptyMsg}</div>`;
       return;
     }
 
@@ -1182,6 +1279,23 @@
 
     $("taskForm").addEventListener("submit", handleSubmitTask);
     $("refreshTasksBtn").addEventListener("click", loadTasks);
+
+    $("taskFilterTabs").querySelectorAll(".mini-tab").forEach((tab) => {
+      tab.addEventListener("click", () => {
+        const nextFilter = tab.dataset.filter;
+        if (nextFilter === state.taskFilter) return;
+        state.taskFilter = nextFilter;
+        state.taskPage = 1;
+        syncTaskFilterTabs();
+        loadTasks();
+      });
+    });
+
+    $("pageSizeSelect").addEventListener("change", (e) => {
+      state.taskPageSize = Number(e.target.value) || 5;
+      state.taskPage = 1;
+      loadTasks();
+    });
 
     $("confirmSubmitBtn").addEventListener("click", executeConfirmedTask);
     $("confirmCancelBtn").addEventListener("click", closeConfirmModal);

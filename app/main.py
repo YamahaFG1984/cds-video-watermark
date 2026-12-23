@@ -454,8 +454,14 @@ def create_app(
         return started or db.get_task_with_items(task_id)  # type: ignore[return-value]
 
     @app.get("/api/tasks")
-    async def list_tasks() -> List[Dict[str, Any]]:
-        return db.list_tasks(limit=50)
+    async def list_tasks(
+        page: int = Query(1, ge=1),
+        page_size: int = Query(5, ge=1, le=50),
+        status: str = Query("all"),
+    ) -> Dict[str, Any]:
+        return db.list_tasks_paginated(
+            page=page, page_size=page_size, status_filter=status
+        )
 
     @app.get("/api/tasks/{task_id}")
     async def get_task(task_id: str) -> Dict[str, Any]:

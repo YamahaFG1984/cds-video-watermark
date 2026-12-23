@@ -191,3 +191,57 @@ def test_multi_video_single_student_and_folder_scan(tmp_path: Path):
         assert clean_resp.status_code == 200
         assert clean_resp.json()["removed_files"] == 3
         assert not out_root.exists()
+
+
+def test_task_list_pagination_and_status_filter(tmp_path: Path):
+    sample_video = _create_sample_mp4(tmp_path / "clip.mp4", duration_sec=1)
+    app = create_app(data_dir=tmp_path / "data", max_workers=2)
+
+    with TestClient(app) as client:
+        vid = client.post(
+            "/api/videos/local", json={"path": str(sample_video)}
+        ).json()["id"]
+
+        created_ids = []
+        for idx in range(7):
+            resp = client.post(
+                "/api/tasks",
+                json={
+                    "name": f"分页测试任务_{idx + 1}",
+                    "video_ids": [vid],
+                    "students": [{"name": f"学员{idx + 1}", "phone": f"1380000000{idx}"}],
+                    "encoder": "libx264",
+                    "position_mode": "floating",
+                },
+            )
+            assert resp.status_code == 200
+            created_ids.append(resp.json()["id"])
+
+        # Wait for all 7 tiny tasks to complete
+        deadline = time.time() + 40
+        while time.time() < deadline:
+            page1 = client.get("/api/tasks?page=1&page_size=5&status=completed").json()
+            if page1["total"] == 7:
+                break
+            time.sleep(0.25)
+
+        p1 = client.get("/api/tasks?page=1&page_size=5").json()
+        assert p1["total"] == 7
+        assert p1["total_pages"] == 2
+        assert p1["page"] == 1
+        assert len(p1["items"]) == 5
+
+        p2 = client.get("/api/tasks?page=2&page_size=5").json()
+        assert p2["total"] == 7
+        assert p2["page"] == 2
+        assert len(p2["items"]) == 2
+
+        # Out-of-range page clamps cleanly to last page
+        p99 = client.get("/api/tasks?page=99&page_size=5").json()
+        assert p99["page"] == 2
+        assert len(p99["items"]) == 2
+
+        # Status filters
+        assert client.get("/api/tasks?status=completed").json()["total"] == 7
+        assert client.get("/api/tasks?status=active").json()["total"] == 0
+        assert client.get("/api/tasks?status=failed").json()["total"] == 0
