@@ -40,7 +40,18 @@
    - **开机自启（可选）**：按 `Win + R` 输入 `shell:startup` 回车，把快捷方式拖进打开的「启动」文件夹，以后每次开机就会自动启动。
 
 ## 常用环境变量（可选）
-- `WATERMARK_MAX_WORKERS`：并发转码数（默认 `2`）
+- `WATERMARK_MAX_WORKERS`：并发转码数（默认按本机线程数自动设定：≥24 线程为 `6` 路、≥12 线程为 `4` 路、≥8 线程为 `3` 路、其余 `2` 路）
+- `WATERMARK_MAX_NVENC_SESSIONS`：NVIDIA 显卡最大并发 NVENC 会话数（默认 `3`，超出并发自动分流给 CPU `libx264` 混跑；若新驱动支持可调至 `5`）
 - `WATERMARK_PORT`：服务端口（默认 `8000`）
 - `WATERMARK_DATA_DIR`：自定义数据与输出根目录（默认 `./data`）
 - `WATERMARK_FONT`：自定义中文字体文件路径（也可直接将 `.ttf`/`.ttc` 放入 `fonts/` 目录）
+
+## 本机性能压测脚本
+在目标部署机器上可运行 30 秒片段对比测试，量化各编码器与并发混跑的真实吞吐：
+```bash
+# macOS
+.venv/bin/python benchmark.py /path/to/video.mp4
+
+# Windows
+.venv\Scripts\python.exe benchmark.py "D:\path\to\video.mp4"
+```

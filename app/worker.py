@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from app import config
 from app.core.watermark_engine import (
     TaskCancelledError,
     WatermarkStyle,
@@ -18,13 +19,22 @@ from app.db import Database, utc_now_iso
 
 
 class TaskManager:
-    """Manages local FFmpeg watermark jobs with bounded concurrency, cancellation, and live SSE broadcasts."""
+    """Manages local FFmpeg watermark jobs with bounded concurrency, GPU/CPU overflow, cancellation, and SSE."""
 
-    def __init__(self, db: Database, tmp_dir: Path, max_workers: int = 2) -> None:
+    def __init__(
+        self,
+        db: Database,
+        tmp_dir: Path,
+        max_workers: int = 2,
+        max_nvenc_sessions: int = 3,
+    ) -> None:
         self.db = db
         self.tmp_dir = Path(tmp_dir)
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
         self.max_workers = max(1, max_workers)
+        self.max_nvenc_sessions = max(1, max_nvenc_sessions)
+        self._nvenc_semaphore = threading.BoundedSemaphore(self.max_nvenc_sessions)
+        self._ffmpeg_threads = config.compute_ffmpeg_threads(self.max_workers)
 
         self._executor = ThreadPoolExecutor(
             max_workers=self.max_workers, thread_name_prefix="wm-worker"
@@ -196,6 +206,7 @@ class TaskManager:
             if snap:
                 self._broadcast(task_id, snap)
 
+        nvenc_acquired = False
         try:
             style = WatermarkStyle(
                 position_mode=task.get("position_mode") or "floating"
@@ -203,14 +214,25 @@ class TaskManager:
             make_watermark(item["watermark_text"], wm_path, style=style)
             src_path = item.get("source_path") or task["source_path"]
             duration = item.get("video_duration") or task.get("video_duration") or None
+            requested_encoder = task.get("encoder") or "auto"
+            effective_encoder = requested_encoder
+
+            # Hybrid GPU + CPU scheduling for NVENC:
+            # Cap concurrent GPU sessions to avoid GeForce driver limits; overflow excess jobs to CPU libx264.
+            if requested_encoder == "nvenc":
+                nvenc_acquired = self._nvenc_semaphore.acquire(blocking=False)
+                if not nvenc_acquired:
+                    effective_encoder = "libx264"
+
             burn_watermark(
                 src_path=src_path,
                 wm_path=wm_path,
                 out_path=item["output_path"],
                 duration=duration,
-                encoder=task.get("encoder") or "auto",
+                encoder=effective_encoder,
                 style=style,
                 speed_factor=float(task.get("speed_factor") or 1.0),
+                ffmpeg_threads=self._ffmpeg_threads,
                 on_progress=_on_progress,
                 cancel_event=cancel_event,
                 on_process_start=_on_process_start,
@@ -238,6 +260,8 @@ class TaskManager:
                 finished_at=utc_now_iso(),
             )
         finally:
+            if nvenc_acquired:
+                self._nvenc_semaphore.release()
             if proc_holder:
                 with self._lock:
                     procs = self._active_procs.get(task_id)

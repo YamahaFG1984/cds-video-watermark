@@ -14,7 +14,31 @@ OUTPUTS_DIR = DATA_DIR / "outputs"
 TMP_DIR = DATA_DIR / "tmp"
 DB_PATH = DATA_DIR / "app.db"
 
-MAX_WORKERS = max(1, int(os.environ.get("WATERMARK_MAX_WORKERS", "2")))
+CPU_COUNT = os.cpu_count() or 4
+
+
+def _default_max_workers() -> int:
+    # Auto-scale concurrency for high-core workstations (e.g. Ryzen 9 5950X 32T -> 6 workers)
+    if CPU_COUNT >= 24:
+        return 6
+    if CPU_COUNT >= 12:
+        return 4
+    if CPU_COUNT >= 8:
+        return 3
+    return 2
+
+
+MAX_WORKERS = max(
+    1,
+    int(os.environ.get("WATERMARK_MAX_WORKERS", str(_default_max_workers()))),
+)
+# GeForce consumer GPUs cap concurrent NVENC sessions (3 on older drivers, 5-8 on newer ones).
+# Keeping default at 3 guarantees zero session-limit errors while excess workers overflow to CPU.
+MAX_NVENC_SESSIONS = max(
+    1,
+    int(os.environ.get("WATERMARK_MAX_NVENC_SESSIONS", "3")),
+)
+
 HOST = os.environ.get("WATERMARK_HOST", "127.0.0.1")
 PORT = int(os.environ.get("WATERMARK_PORT", "8000"))
 
@@ -38,6 +62,12 @@ FONT_CANDIDATES: List[str] = [
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
 ]
+
+
+def compute_ffmpeg_threads(max_workers: int) -> int:
+    """Allocate per-FFmpeg CPU thread count to prevent thread contention under high concurrency."""
+    workers = max(1, int(max_workers))
+    return max(2, min(8, CPU_COUNT // workers))
 
 
 def ensure_data_dirs() -> None:
@@ -73,7 +103,6 @@ def resolve_font_path() -> str:
     if env_font and Path(env_font).is_file():
         return env_font
 
-    # Check optional project-bundled fonts directory first (useful for portable deployment)
     bundled_fonts_dir = BASE_DIR / "fonts"
     if bundled_fonts_dir.is_dir():
         for ext in ("*.ttc", "*.ttf", "*.otf"):
@@ -85,7 +114,6 @@ def resolve_font_path() -> str:
         if Path(candidate).is_file():
             return candidate
 
-    # Windows per-user installed fonts directory
     local_app_data = os.environ.get("LOCALAPPDATA")
     if local_app_data:
         user_fonts = Path(local_app_data) / "Microsoft" / "Windows" / "Fonts"

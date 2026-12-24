@@ -101,7 +101,12 @@ def create_app(
 
     db = Database(db_path)
     worker_count = max_workers if max_workers is not None else config.MAX_WORKERS
-    manager = TaskManager(db=db, tmp_dir=tmp_dir, max_workers=worker_count)
+    manager = TaskManager(
+        db=db,
+        tmp_dir=tmp_dir,
+        max_workers=worker_count,
+        max_nvenc_sessions=config.MAX_NVENC_SESSIONS,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -142,7 +147,10 @@ def create_app(
         return {
             "platform": platform.system(),
             "machine": platform.machine(),
+            "cpu_count": config.CPU_COUNT,
             "max_workers": worker_count,
+            "ffmpeg_threads": config.compute_ffmpeg_threads(worker_count),
+            "max_nvenc_sessions": config.MAX_NVENC_SESSIONS,
             "encoders": get_available_encoders(),
             "default_encoder": get_default_encoder(),
             "watermark_modes": get_watermark_modes(),

@@ -172,7 +172,8 @@
       state.selectedEncoder = info.default_encoder || "libx264";
       state.selectedWatermarkMode = info.default_watermark_mode || "floating";
       state.selectedSpeed = Number(info.default_speed || 1.0);
-      $("systemInfoBadge").textContent = `${info.platform} (${info.machine}) · 并发 ${info.max_workers} 路`;
+      const cpuText = info.cpu_count ? `${info.cpu_count} 线程 · ` : "";
+      $("systemInfoBadge").textContent = `${info.platform} (${info.machine}) · ${cpuText}并发 ${info.max_workers} 路`;
       renderWatermarkModes(info.watermark_modes || []);
       renderSpeedOptions(info.speed_options || []);
       renderEncoderOptions(info.encoders || []);

@@ -272,8 +272,8 @@ def get_available_encoders() -> List[Dict[str, Any]]:
                 (
                     "nvenc",
                     "h264_nvenc",
-                    "硬件加速 (NVIDIA NVENC)",
-                    "使用 NVIDIA 显卡硬件编码，CPU 占用更低",
+                    "硬件加速 (NVIDIA NVENC · GPU+CPU 混跑)",
+                    "优先使用 NVIDIA 显卡硬解+硬编，高并发时自动分流 CPU 并行加速",
                 ),
                 (
                     "qsv",
@@ -424,7 +424,9 @@ def build_overlay_filter(style: Optional[WatermarkStyle] = None) -> str:
     )
 
 
-def build_encoder_args(encoder: str, source_bitrate: int = 0) -> List[str]:
+def build_encoder_args(
+    encoder: str, source_bitrate: int = 0, ffmpeg_threads: int = 0
+) -> List[str]:
     resolved = resolve_encoder(encoder)
     if resolved == "videotoolbox":
         return [
@@ -442,9 +444,13 @@ def build_encoder_args(encoder: str, source_bitrate: int = 0) -> List[str]:
             "-c:v",
             "h264_nvenc",
             "-preset",
-            "p4",
+            "p2",
+            "-rc",
+            "vbr",
             "-cq",
-            "23",
+            "24",
+            "-b:v",
+            "0",
             "-pix_fmt",
             "yuv420p",
         ]
@@ -472,7 +478,7 @@ def build_encoder_args(encoder: str, source_bitrate: int = 0) -> List[str]:
             "-pix_fmt",
             "yuv420p",
         ]
-    return [
+    args = [
         "-c:v",
         "libx264",
         "-preset",
@@ -482,49 +488,33 @@ def build_encoder_args(encoder: str, source_bitrate: int = 0) -> List[str]:
         "-pix_fmt",
         "yuv420p",
     ]
+    if ffmpeg_threads and ffmpeg_threads > 0:
+        args.extend(["-threads", str(int(ffmpeg_threads))])
+    return args
 
 
-def burn_watermark(
-    src_path: Union[str, Path],
-    wm_path: Union[str, Path],
-    out_path: Union[str, Path],
+def _run_ffmpeg_once(
+    src: Path,
+    wm: Path,
+    tmp_out: Path,
     *,
-    duration: Optional[float] = None,
-    encoder: str = "auto",
-    style: Optional[WatermarkStyle] = None,
-    speed_factor: float = 1.0,
-    on_progress: Optional[Callable[[float, str], None]] = None,
-    cancel_event: Optional[threading.Event] = None,
-    on_process_start: Optional[Callable[[subprocess.Popen], None]] = None,
-) -> Path:
-    """Burn a PNG watermark onto a video (with optional A/V speedup) and live progress."""
-    src = Path(src_path)
-    wm = Path(wm_path)
-    out = Path(out_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-
-    speed = resolve_speed_factor(speed_factor)
-    needs_speedup = abs(speed - 1.0) > 1e-6
-
-    has_audio = True
-    if duration is None or duration <= 0 or needs_speedup:
-        info = probe_video(src)
-        if duration is None or duration <= 0:
-            duration = info.duration
-        source_bitrate = info.bitrate
-        has_audio = info.audio_codec is not None
-    else:
-        source_bitrate = 0
-
-    expected_out_duration = (
-        (duration / speed) if (duration and duration > 0) else duration
-    )
-
-    tmp_out = out.with_name(f"{out.stem}.tmp{out.suffix}")
+    vf: str,
+    encoder: str,
+    source_bitrate: int,
+    ffmpeg_threads: int,
+    use_cuda_hwaccel: bool,
+    speed: float,
+    needs_speedup: bool,
+    has_audio: bool,
+    expected_out_duration: Optional[float],
+    on_progress: Optional[Callable[[float, str], None]],
+    cancel_event: Optional[threading.Event],
+    on_process_start: Optional[Callable[[subprocess.Popen], None]],
+) -> None:
     _safe_unlink(tmp_out)
-
-    vf = build_overlay_filter(style)
-    encoder_args = build_encoder_args(encoder, source_bitrate=source_bitrate)
+    encoder_args = build_encoder_args(
+        encoder, source_bitrate=source_bitrate, ffmpeg_threads=ffmpeg_threads
+    )
 
     cmd = [
         resolve_ffmpeg_binary("ffmpeg"),
@@ -535,11 +525,10 @@ def burn_watermark(
         "-progress",
         "pipe:1",
         "-nostats",
-        "-i",
-        str(src),
-        "-i",
-        str(wm),
     ]
+    if use_cuda_hwaccel:
+        cmd.extend(["-hwaccel", "cuda"])
+    cmd.extend(["-i", str(src), "-i", str(wm)])
 
     if needs_speedup:
         # Apply setpts BEFORE overlay so watermark motion uses post-speedup playback time
@@ -665,16 +654,99 @@ def burn_watermark(
         if retcode != 0:
             err_msg = "".join(stderr_chunks).strip() or f"ffmpeg exit code {retcode}"
             raise RuntimeError(f"FFmpeg 处理失败: {err_msg}")
-
-        os.replace(tmp_out, out)
-        if on_progress:
-            on_progress(100.0, current_speed)
-        return out
     except Exception:
         if proc.poll() is None:
             _terminate_process(proc)
         _safe_unlink(tmp_out)
         raise
+
+
+def burn_watermark(
+    src_path: Union[str, Path],
+    wm_path: Union[str, Path],
+    out_path: Union[str, Path],
+    *,
+    duration: Optional[float] = None,
+    encoder: str = "auto",
+    style: Optional[WatermarkStyle] = None,
+    speed_factor: float = 1.0,
+    ffmpeg_threads: int = 0,
+    on_progress: Optional[Callable[[float, str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+    on_process_start: Optional[Callable[[subprocess.Popen], None]] = None,
+) -> Path:
+    """Burn a PNG watermark onto a video (with optional A/V speedup, CUDA decode, and CPU fallback)."""
+    src = Path(src_path)
+    wm = Path(wm_path)
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    speed = resolve_speed_factor(speed_factor)
+    needs_speedup = abs(speed - 1.0) > 1e-6
+
+    has_audio = True
+    if duration is None or duration <= 0 or needs_speedup:
+        info = probe_video(src)
+        if duration is None or duration <= 0:
+            duration = info.duration
+        source_bitrate = info.bitrate
+        has_audio = info.audio_codec is not None
+    else:
+        source_bitrate = 0
+
+    expected_out_duration = (
+        (duration / speed) if (duration and duration > 0) else duration
+    )
+
+    tmp_out = out.with_name(f"{out.stem}.tmp{out.suffix}")
+    vf = build_overlay_filter(style)
+    resolved = resolve_encoder(encoder)
+
+    # Attempt primary encoder (with CUDA hardware decode for NVENC); if a hardware encoder
+    # hits a driver/session/pixel-format failure, transparently fall back to libx264.
+    attempts: List[Tuple[str, bool]] = []
+    if resolved == "nvenc":
+        attempts = [("nvenc", True), ("nvenc", False), ("libx264", False)]
+    elif resolved != "libx264":
+        attempts = [(resolved, False), ("libx264", False)]
+    else:
+        attempts = [("libx264", False)]
+
+    last_error: Optional[Exception] = None
+    for idx, (enc_try, use_cuda) in enumerate(attempts):
+        try:
+            _run_ffmpeg_once(
+                src,
+                wm,
+                tmp_out,
+                vf=vf,
+                encoder=enc_try,
+                source_bitrate=source_bitrate,
+                ffmpeg_threads=ffmpeg_threads,
+                use_cuda_hwaccel=use_cuda,
+                speed=speed,
+                needs_speedup=needs_speedup,
+                has_audio=has_audio,
+                expected_out_duration=expected_out_duration,
+                on_progress=on_progress,
+                cancel_event=cancel_event,
+                on_process_start=on_process_start,
+            )
+            os.replace(tmp_out, out)
+            if on_progress:
+                on_progress(100.0, "")
+            return out
+        except TaskCancelledError:
+            raise
+        except Exception as exc:
+            last_error = exc
+            if idx == len(attempts) - 1:
+                raise
+            # Continue to fallback attempt
+
+    if last_error:
+        raise last_error
+    return out
 
 
 def _terminate_process(proc: subprocess.Popen) -> None:

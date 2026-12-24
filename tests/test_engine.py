@@ -164,3 +164,20 @@ def test_burn_watermark_with_speedup_audio_and_silent(tmp_path: Path):
     silent_info = probe_video(out_silent)
     assert abs(silent_info.duration - 2.0) < 0.35
     assert silent_info.audio_codec is None
+
+
+def test_encoder_args_threads_and_nvenc_tuning(monkeypatch):
+    from app import config
+    from app.core import watermark_engine as we
+
+    assert config.compute_ffmpeg_threads(6) >= 2
+    x264_args = we.build_encoder_args("libx264", ffmpeg_threads=5)
+    assert "-threads" in x264_args
+    assert x264_args[x264_args.index("-threads") + 1] == "5"
+
+    # Simulate an NVIDIA Windows machine to verify NVENC tuning flags
+    monkeypatch.setattr(we, "resolve_encoder", lambda enc: enc)
+    nvenc_args = we.build_encoder_args("nvenc")
+    assert "h264_nvenc" in nvenc_args
+    assert "-preset" in nvenc_args and "p2" in nvenc_args
+    assert "-b:v" in nvenc_args and "0" in nvenc_args
