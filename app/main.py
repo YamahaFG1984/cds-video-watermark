@@ -123,7 +123,19 @@ def create_app(
         index_file = STATIC_DIR / "index.html"
         if not index_file.is_file():
             raise HTTPException(status_code=404, detail="前端页面尚未部署")
-        return HTMLResponse(index_file.read_text(encoding="utf-8"))
+        html = index_file.read_text(encoding="utf-8")
+        # Auto cache-bust static assets by mtime so browsers never use stale JS/CSS after updates
+        for asset in ("styles.css", "app.js"):
+            asset_path = STATIC_DIR / asset
+            if asset_path.is_file():
+                ver = int(asset_path.stat().st_mtime)
+                html = html.replace(
+                    f"/static/{asset}", f"/static/{asset}?v={ver}"
+                )
+        return HTMLResponse(
+            html,
+            headers={"Cache-Control": "no-store, max-age=0"},
+        )
 
     @app.get("/api/system/info")
     async def system_info() -> Dict[str, Any]:

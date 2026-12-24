@@ -178,6 +178,7 @@
       renderEncoderOptions(info.encoders || []);
     } catch (err) {
       $("systemInfoBadge").textContent = "无法获取本机信息";
+      renderSpeedOptions([]);
     }
   }
 
@@ -1384,6 +1385,7 @@
   // ---------- Init ----------
   bindEvents();
   renderStudentTable();
+  renderSpeedOptions([]);
   loadSystemInfo();
   loadRecentVideos();
   loadTasks();
