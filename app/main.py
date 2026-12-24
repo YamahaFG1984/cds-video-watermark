@@ -26,12 +26,15 @@ from app.core.parser import (
     sanitize_filename,
 )
 from app.core.watermark_engine import (
+    ALLOWED_SPEED_FACTORS,
     get_available_encoders,
     get_default_encoder,
     get_default_watermark_mode,
+    get_speed_options,
     get_watermark_modes,
     probe_video,
     resolve_encoder,
+    resolve_speed_factor,
     resolve_watermark_mode,
 )
 from app.db import Database, utc_now_iso
@@ -62,6 +65,7 @@ class CreateTaskRequest(BaseModel):
     students: List[StudentInput] = Field(..., min_length=1)
     encoder: str = Field(default="auto")
     position_mode: str = Field(default="floating")
+    speed_factor: float = Field(default=1.0)
 
 
 def _clean_local_path_input(raw_path: str) -> Path:
@@ -131,6 +135,8 @@ def create_app(
             "default_encoder": get_default_encoder(),
             "watermark_modes": get_watermark_modes(),
             "default_watermark_mode": get_default_watermark_mode(),
+            "speed_options": get_speed_options(),
+            "default_speed": 1.0,
             "outputs_dir": str(outputs_dir),
         }
 
@@ -389,6 +395,13 @@ def create_app(
 
         resolved_encoder = resolve_encoder(body.encoder)
         resolved_mode = resolve_watermark_mode(body.position_mode)
+        requested_speed = round(float(body.speed_factor), 2)
+        if requested_speed not in ALLOWED_SPEED_FACTORS:
+            raise HTTPException(
+                status_code=400,
+                detail="不支持的视频倍速，仅支持 1 / 1.3 / 1.5 / 1.8 / 2 倍速",
+            )
+        resolved_speed = resolve_speed_factor(requested_speed)
 
         planned_outputs = build_multi_item_outputs(
             task_output_dir, cleaned_students, videos
@@ -414,6 +427,7 @@ def create_app(
             "video_height": first_video["height"],
             "encoder": resolved_encoder,
             "position_mode": resolved_mode,
+            "speed_factor": resolved_speed,
             "status": "pending",
             "output_dir": str(task_output_dir),
             "created_at": utc_now_iso(),

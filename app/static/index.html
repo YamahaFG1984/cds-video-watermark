@@ -113,18 +113,27 @@
             </div>
           </div>
 
-          <!-- 4. Encoder Selection -->
+          <!-- 4. Video Speed -->
           <div class="field-group">
-            <label>4. 编码策略</label>
+            <label>4. 视频倍速</label>
+            <div class="speed-grid" id="speedOptions">
+              <!-- Populated dynamically from /api/system/info -->
+            </div>
+            <p class="helper-text">选择加速后，输出视频的画面与人声将同步加速（保持不变调）。</p>
+          </div>
+
+          <!-- 5. Encoder Selection -->
+          <div class="field-group">
+            <label>5. 编码策略</label>
             <div class="option-grid" id="encoderOptions">
               <!-- Populated dynamically from /api/system/info -->
             </div>
           </div>
 
-          <!-- 5. Students Input -->
+          <!-- 6. Students Input -->
           <div class="field-group">
             <div class="field-header-row">
-              <label>5. 学员名单（姓名 + 手机号）<span class="required">*</span></label>
+              <label>6. 学员名单（姓名 + 手机号）<span class="required">*</span></label>
               <div class="mini-tabs" id="studentModeTabs">
                 <button type="button" class="mini-tab active" data-mode="paste">多行文本粘贴</button>
                 <button type="button" class="mini-tab" data-mode="table">逐条录入</button>
@@ -220,6 +229,10 @@
           <div class="modal-row">
             <span class="modal-label">水印方式</span>
             <span class="modal-value" id="confirmModeInfo"></span>
+          </div>
+          <div class="modal-row">
+            <span class="modal-label">视频倍速</span>
+            <span class="modal-value" id="confirmSpeedInfo"></span>
           </div>
           <div class="modal-row">
             <span class="modal-label">编码策略</span>

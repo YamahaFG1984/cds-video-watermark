@@ -245,3 +245,61 @@ def test_task_list_pagination_and_status_filter(tmp_path: Path):
         assert client.get("/api/tasks?status=completed").json()["total"] == 7
         assert client.get("/api/tasks?status=active").json()["total"] == 0
         assert client.get("/api/tasks?status=failed").json()["total"] == 0
+
+
+def test_task_with_video_speedup_api(tmp_path: Path):
+    sample_video = _create_sample_mp4(tmp_path / "speed_src.mp4", duration_sec=4)
+    app = create_app(data_dir=tmp_path / "data", max_workers=1)
+
+    with TestClient(app) as client:
+        sys_info = client.get("/api/system/info").json()
+        assert [opt["value"] for opt in sys_info["speed_options"]] == [
+            1.0,
+            1.3,
+            1.5,
+            1.8,
+            2.0,
+        ]
+
+        vid = client.post(
+            "/api/videos/local", json={"path": str(sample_video)}
+        ).json()["id"]
+
+        # Invalid speed rejected
+        bad = client.post(
+            "/api/tasks",
+            json={
+                "name": "非法倍速",
+                "video_ids": [vid],
+                "students": [{"name": "张三", "phone": "13800000001"}],
+                "speed_factor": 3.0,
+            },
+        )
+        assert bad.status_code == 400
+
+        # Valid 2.0x speed task succeeds and halves video duration
+        task = client.post(
+            "/api/tasks",
+            json={
+                "name": "二倍速测试",
+                "video_ids": [vid],
+                "students": [{"name": "张三", "phone": "13800000001"}],
+                "encoder": "libx264",
+                "speed_factor": 2.0,
+            },
+        ).json()
+        assert task["speed_factor"] == 2.0
+
+        deadline = time.time() + 30
+        final_task = task
+        while time.time() < deadline:
+            final_task = client.get(f"/api/tasks/{task['id']}").json()
+            if final_task["status"] not in ("pending", "running"):
+                break
+            time.sleep(0.25)
+
+        assert final_task["status"] == "completed", final_task
+        from app.core.watermark_engine import probe_video
+
+        out_info = probe_video(final_task["items"][0]["output_path"])
+        assert abs(out_info.duration - 2.0) < 0.35

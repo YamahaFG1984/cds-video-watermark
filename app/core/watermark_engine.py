@@ -352,6 +352,44 @@ def resolve_watermark_mode(mode: str) -> str:
     return mode if mode in valid else get_default_watermark_mode()
 
 
+SPEED_OPTIONS: List[Dict[str, Any]] = [
+    {"value": 1.0, "label": "原速", "short_label": "原速 (1x)"},
+    {"value": 1.3, "label": "1.3x", "short_label": "1.3x"},
+    {"value": 1.5, "label": "1.5x", "short_label": "1.5x"},
+    {"value": 1.8, "label": "1.8x", "short_label": "1.8x"},
+    {"value": 2.0, "label": "2x", "short_label": "2x"},
+]
+ALLOWED_SPEED_FACTORS = {opt["value"] for opt in SPEED_OPTIONS}
+
+
+def get_speed_options() -> List[Dict[str, Any]]:
+    return SPEED_OPTIONS
+
+
+def resolve_speed_factor(speed: float) -> float:
+    try:
+        val = round(float(speed), 2)
+    except (TypeError, ValueError):
+        return 1.0
+    if val in ALLOWED_SPEED_FACTORS:
+        return val
+    return 1.0
+
+
+def _build_atempo_chain(speed: float) -> str:
+    """Build valid FFmpeg atempo filter chain (each filter supports 0.5..2.0)."""
+    remaining = float(speed)
+    filters: List[str] = []
+    while remaining > 2.0:
+        filters.append("atempo=2.0")
+        remaining /= 2.0
+    while remaining < 0.5:
+        filters.append("atempo=0.5")
+        remaining /= 0.5
+    filters.append(f"atempo={remaining:.4g}")
+    return ",".join(filters)
+
+
 def build_overlay_filter(style: Optional[WatermarkStyle] = None) -> str:
     """Build FFmpeg overlay filter expression according to position_mode."""
     style = style or WatermarkStyle()
@@ -454,22 +492,33 @@ def burn_watermark(
     duration: Optional[float] = None,
     encoder: str = "auto",
     style: Optional[WatermarkStyle] = None,
+    speed_factor: float = 1.0,
     on_progress: Optional[Callable[[float, str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
     on_process_start: Optional[Callable[[subprocess.Popen], None]] = None,
 ) -> Path:
-    """Burn a PNG watermark onto a video with real-time progress reporting and cancellation."""
+    """Burn a PNG watermark onto a video (with optional A/V speedup) and live progress."""
     src = Path(src_path)
     wm = Path(wm_path)
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
 
-    if duration is None or duration <= 0:
+    speed = resolve_speed_factor(speed_factor)
+    needs_speedup = abs(speed - 1.0) > 1e-6
+
+    has_audio = True
+    if duration is None or duration <= 0 or needs_speedup:
         info = probe_video(src)
-        duration = info.duration
+        if duration is None or duration <= 0:
+            duration = info.duration
         source_bitrate = info.bitrate
+        has_audio = info.audio_codec is not None
     else:
         source_bitrate = 0
+
+    expected_out_duration = (
+        (duration / speed) if (duration and duration > 0) else duration
+    )
 
     tmp_out = out.with_name(f"{out.stem}.tmp{out.suffix}")
     _safe_unlink(tmp_out)
@@ -490,15 +539,59 @@ def burn_watermark(
         str(src),
         "-i",
         str(wm),
-        "-filter_complex",
-        vf,
-        *encoder_args,
-        "-c:a",
-        "copy",
-        "-movflags",
-        "+faststart",
-        str(tmp_out),
     ]
+
+    if needs_speedup:
+        # Apply setpts BEFORE overlay so watermark motion uses post-speedup playback time
+        if has_audio:
+            atempo = _build_atempo_chain(speed)
+            filter_graph = (
+                f"[0:v]setpts=PTS/{speed:.4g}[vspeed];"
+                f"[vspeed][1:v]{vf}[vout];"
+                f"[0:a]{atempo}[aout]"
+            )
+            cmd.extend(
+                [
+                    "-filter_complex",
+                    filter_graph,
+                    "-map",
+                    "[vout]",
+                    "-map",
+                    "[aout]",
+                    *encoder_args,
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "128k",
+                ]
+            )
+        else:
+            filter_graph = (
+                f"[0:v]setpts=PTS/{speed:.4g}[vspeed];"
+                f"[vspeed][1:v]{vf}[vout]"
+            )
+            cmd.extend(
+                [
+                    "-filter_complex",
+                    filter_graph,
+                    "-map",
+                    "[vout]",
+                    *encoder_args,
+                    "-an",
+                ]
+            )
+    else:
+        cmd.extend(
+            [
+                "-filter_complex",
+                vf,
+                *encoder_args,
+                "-c:a",
+                "copy",
+            ]
+        )
+
+    cmd.extend(["-movflags", "+faststart", str(tmp_out)])
 
     if cancel_event and cancel_event.is_set():
         raise TaskCancelledError("任务已取消")
@@ -545,11 +638,14 @@ def burn_watermark(
                 if key == "speed":
                     current_speed = "" if val == "N/A" else val.strip()
                 elif key in ("out_time_us", "out_time_ms"):
-                    if val != "N/A" and duration and duration > 0:
+                    if val != "N/A" and expected_out_duration and expected_out_duration > 0:
                         try:
                             out_us = int(val)
                             out_sec = out_us / 1_000_000.0
-                            pct = min(99.5, max(0.0, (out_sec / duration) * 100.0))
+                            pct = min(
+                                99.5,
+                                max(0.0, (out_sec / expected_out_duration) * 100.0),
+                            )
                             if pct >= last_percent:
                                 last_percent = pct
                                 if on_progress:

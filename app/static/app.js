@@ -5,6 +5,7 @@
     recentVideos: [],
     selectedEncoder: "libx264",
     selectedWatermarkMode: "floating",
+    selectedSpeed: 1.0,
     studentMode: "paste", // "paste" | "table"
     parsedPaste: { students: [], errors: [], duplicates: 0, skipped_headers: 0 },
     tableStudents: [{ name: "", phone: "" }],
@@ -170,8 +171,10 @@
       state.systemInfo = info;
       state.selectedEncoder = info.default_encoder || "libx264";
       state.selectedWatermarkMode = info.default_watermark_mode || "floating";
+      state.selectedSpeed = Number(info.default_speed || 1.0);
       $("systemInfoBadge").textContent = `${info.platform} (${info.machine}) · 并发 ${info.max_workers} 路`;
       renderWatermarkModes(info.watermark_modes || []);
+      renderSpeedOptions(info.speed_options || []);
       renderEncoderOptions(info.encoders || []);
     } catch (err) {
       $("systemInfoBadge").textContent = "无法获取本机信息";
@@ -203,6 +206,44 @@
         state.selectedWatermarkMode = e.target.value;
         container.querySelectorAll(".choice-option").forEach((el) => {
           el.classList.toggle("selected", el.dataset.modeId === state.selectedWatermarkMode);
+        });
+      });
+    });
+  }
+
+  function renderSpeedOptions(options) {
+    const list =
+      options && options.length
+        ? options
+        : [
+            { value: 1.0, label: "原速", short_label: "原速 (1x)" },
+            { value: 1.3, label: "1.3x", short_label: "1.3x" },
+            { value: 1.5, label: "1.5x", short_label: "1.5x" },
+            { value: 1.8, label: "1.8x", short_label: "1.8x" },
+            { value: 2.0, label: "2x", short_label: "2x" },
+          ];
+    const container = $("speedOptions");
+    container.innerHTML = list
+      .map((opt) => {
+        const val = Number(opt.value);
+        const checked = Math.abs(val - state.selectedSpeed) < 1e-6;
+        return `
+          <label class="speed-pill ${checked ? "selected" : ""}" data-speed="${val}">
+            <input type="radio" name="videoSpeed" value="${val}" ${checked ? "checked" : ""} />
+            <span>${escapeHtml(opt.label)}</span>
+          </label>
+        `;
+      })
+      .join("");
+
+    container.querySelectorAll('input[name="videoSpeed"]').forEach((radio) => {
+      radio.addEventListener("change", (e) => {
+        state.selectedSpeed = Number(e.target.value) || 1.0;
+        container.querySelectorAll(".speed-pill").forEach((el) => {
+          el.classList.toggle(
+            "selected",
+            Math.abs(Number(el.dataset.speed) - state.selectedSpeed) < 1e-6
+          );
         });
       });
     });
@@ -629,6 +670,9 @@
     state.tableStudents = [{ name: "", phone: "" }];
     renderStudentTable();
 
+    state.selectedSpeed = 1.0;
+    renderSpeedOptions(state.systemInfo?.speed_options || []);
+
     setFormError("");
     updateSubmitButton();
   }
@@ -653,6 +697,13 @@
     $("confirmTaskName").textContent = payload.taskName;
     $("confirmTotalOutputs").textContent = `${vidCount} 个视频 × ${stuCount} 位学员 = 共 ${totalOut} 个输出`;
     $("confirmModeInfo").textContent = getModeLabel(payload.positionMode);
+    const speedVal = Number(payload.speedFactor || 1.0);
+    if (speedVal > 1.0) {
+      const targetDur = totalDur > 0 ? `（预计总时长 ${formatDuration(totalDur / speedVal)}）` : "";
+      $("confirmSpeedInfo").textContent = `${speedVal}x 加速${targetDur}`;
+    } else {
+      $("confirmSpeedInfo").textContent = "原速 (1x)";
+    }
     $("confirmEncoderInfo").textContent = getEncoderLabel(payload.encoder);
     $("confirmVideosTitle").textContent = `教学视频（共 ${vidCount} 个 · 总时长 ${formatDuration(totalDur)}）`;
     $("confirmVideosList").innerHTML = payload.videos
@@ -767,6 +818,7 @@
       videos: [...state.selectedVideos],
       encoder: state.selectedEncoder,
       positionMode: state.selectedWatermarkMode,
+      speedFactor: state.selectedSpeed,
       students,
     });
   }
@@ -791,6 +843,7 @@
           students: payload.students,
           encoder: payload.encoder,
           position_mode: payload.positionMode,
+          speed_factor: payload.speedFactor,
         }),
       });
       state.submitting = false;
@@ -998,6 +1051,11 @@
           ENCODER_SHORT_LABELS[task.encoder] || task.encoder || "libx264";
         const modeLabel =
           MODE_SHORT_LABELS[task.position_mode] || task.position_mode || "缓慢漂移";
+        const speedVal = Number(task.speed_factor || 1.0);
+        const speedBadgeHtml =
+          speedVal > 1.0
+            ? `<span class="speed-badge">${speedVal}x 加速</span>`
+            : "";
         const cleanSizeText =
           (summary.output_size_bytes || 0) > 0
             ? ` (${formatBytes(summary.output_size_bytes)})`
@@ -1090,6 +1148,7 @@
                   <span class="task-title">${escapeHtml(task.name)}</span>
                   <span class="badge badge-${escapeHtml(task.status)}">${STATUS_LABELS[task.status] || task.status}</span>
                   <span class="encoder-pill">${modeLabel}</span>
+                  ${speedBadgeHtml}
                   <span class="encoder-pill">${encLabel}</span>
                   ${taskElapsedHtml}
                   ${isCleaned ? '<span class="badge badge-cleaned">视频已清理</span>' : ""}

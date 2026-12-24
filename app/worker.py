@@ -210,6 +210,7 @@ class TaskManager:
                 duration=duration,
                 encoder=task.get("encoder") or "auto",
                 style=style,
+                speed_factor=float(task.get("speed_factor") or 1.0),
                 on_progress=_on_progress,
                 cancel_event=cancel_event,
                 on_process_start=_on_process_start,

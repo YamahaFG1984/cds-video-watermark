@@ -443,6 +443,44 @@ textarea {
   grid-template-columns: repeat(2, 1fr);
 }
 
+.speed-grid {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 8px;
+}
+
+.speed-pill {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: #fff;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+  margin: 0;
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+
+.speed-pill:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.speed-pill.selected {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  color: var(--primary);
+  box-shadow: 0 0 0 1px var(--primary) inset;
+}
+
+.speed-pill input[type="radio"] {
+  display: none;
+}
+
 @media (max-width: 560px) {
   .option-grid-2 {
     grid-template-columns: 1fr;
@@ -861,6 +899,16 @@ textarea {
   background: #fff;
   border: 1px solid var(--border);
   color: var(--text-muted);
+}
+
+.speed-badge {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--warning-soft);
+  border: 1px solid #fde68a;
+  color: #92400e;
+  font-weight: 600;
 }
 
 .elapsed-pill {

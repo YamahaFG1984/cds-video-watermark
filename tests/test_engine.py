@@ -111,3 +111,56 @@ def test_watermark_modes_floating_and_jumping(tmp_path: Path):
         )
         assert out.is_file()
         assert probe_video(out).width == 640
+
+
+def test_burn_watermark_with_speedup_audio_and_silent(tmp_path: Path):
+    # 1. Video WITH audio track (4s at 2.0x -> ~2s, audio preserved)
+    src_with_audio = _create_sample_mp4(tmp_path / "with_audio.mp4", duration_sec=4)
+    wm = make_watermark("赵六 13600000004", tmp_path / "wm.png")
+
+    for speed in (1.3, 1.5, 1.8, 2.0):
+        out = tmp_path / f"speed_{speed}.mp4"
+        burn_watermark(
+            src_with_audio,
+            wm,
+            out,
+            encoder="libx264",
+            speed_factor=speed,
+        )
+        info = probe_video(out)
+        expected = 4.0 / speed
+        assert abs(info.duration - expected) < 0.35, (speed, info.duration, expected)
+        assert info.audio_codec == "aac"
+
+    # 2. Silent video WITHOUT audio track (4s at 2.0x -> ~2s, must not fail on missing [0:a])
+    src_silent = tmp_path / "silent.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=640x360:rate=15:duration=4",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(src_silent),
+        ],
+        check=True,
+    )
+    out_silent = tmp_path / "silent_2x.mp4"
+    burn_watermark(
+        src_silent,
+        wm,
+        out_silent,
+        encoder="libx264",
+        speed_factor=2.0,
+    )
+    silent_info = probe_video(out_silent)
+    assert abs(silent_info.duration - 2.0) < 0.35
+    assert silent_info.audio_codec is None

@@ -57,6 +57,7 @@ class Database:
                     video_height INTEGER NOT NULL DEFAULT 0,
                     encoder TEXT NOT NULL DEFAULT 'auto',
                     position_mode TEXT NOT NULL DEFAULT 'floating',
+                    speed_factor REAL NOT NULL DEFAULT 1.0,
                     status TEXT NOT NULL DEFAULT 'pending',
                     output_dir TEXT NOT NULL,
                     created_at TEXT NOT NULL,
@@ -102,6 +103,10 @@ class Database:
             if "video_count" not in task_cols:
                 conn.execute(
                     "ALTER TABLE tasks ADD COLUMN video_count INTEGER NOT NULL DEFAULT 1"
+                )
+            if "speed_factor" not in task_cols:
+                conn.execute(
+                    "ALTER TABLE tasks ADD COLUMN speed_factor REAL NOT NULL DEFAULT 1.0"
                 )
 
             item_cols = {
@@ -163,18 +168,18 @@ class Database:
     def create_task(
         self, task: Dict[str, Any], items: List[Dict[str, Any]]
     ) -> Dict[str, Any]:
-        task_payload = {"video_count": 1, **task}
+        task_payload = {"video_count": 1, "speed_factor": 1.0, **task}
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO tasks (
                     id, name, video_id, source_path, source_filename, video_count,
                     video_duration, video_width, video_height, encoder,
-                    position_mode, status, output_dir, created_at, started_at, finished_at
+                    position_mode, speed_factor, status, output_dir, created_at, started_at, finished_at
                 ) VALUES (
                     :id, :name, :video_id, :source_path, :source_filename, :video_count,
                     :video_duration, :video_width, :video_height, :encoder,
-                    :position_mode, :status, :output_dir, :created_at, :started_at, :finished_at
+                    :position_mode, :speed_factor, :status, :output_dir, :created_at, :started_at, :finished_at
                 )
                 """,
                 task_payload,
@@ -510,6 +515,7 @@ class Database:
         video_count = max(int(task.get("video_count") or 1), len(distinct_videos) or 1)
 
         task["video_count"] = video_count
+        task["speed_factor"] = float(task.get("speed_factor") or 1.0)
         task["items"] = items
         task["outputs_cleaned"] = bool(task.get("cleaned_at"))
         task["summary"] = {
